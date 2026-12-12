@@ -6,6 +6,9 @@ export function providerStatusSummary(provider: ProviderStatus): string {
       ? `${provider.displayName} is temporarily rate-limited until ${new Date(provider.retryAt).toLocaleString()}`
       : `${provider.displayName} is temporarily rate-limited`;
   }
+  if (provider.state === "blocked" && provider.reasonCode === "entitlement_required") {
+    return `${provider.displayName} requires Pro access for the API key owner`;
+  }
   if (provider.state === "blocked" && provider.reasonCode === "authentication_failed") {
     return `${provider.displayName} authentication needs attention`;
   }

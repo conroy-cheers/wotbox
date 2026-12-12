@@ -24,6 +24,9 @@ pub trait DownloadClient: Send + Sync {
     }
 
     async fn free_space(&self) -> Result<i64>;
+    async fn check_submission(&self) -> Result<()> {
+        self.free_space().await.map(|_| ())
+    }
     async fn downloads(&self, limit: u32, offset: u32) -> Result<Vec<ObservedDownload>>;
     async fn downloads_with_class(
         &self,
@@ -379,6 +382,32 @@ impl DownloadClient for QbittorrentClient {
         ))))
     }
 
+    async fn check_submission(&self) -> Result<()> {
+        self.execute(RequestClass::Download, || async {
+            let response = self
+                .request(reqwest::Method::GET, "/api/v2/app/version")
+                .send()
+                .await
+                .map_err(transient)?;
+            let version = successful(response, "qBittorrent version")
+                .await?
+                .text()
+                .await
+                .map_err(transient)?;
+            if !version
+                .trim()
+                .trim_start_matches('v')
+                .split('.')
+                .next()
+                .is_some_and(|v| v.parse::<u32>().is_ok())
+            {
+                return Err(transient("Invalid qBittorrent API response"));
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn sync_downloads(&self, reset: bool) -> Result<Arc<DownloadClientDelta>> {
         let mut state = self.sync_state.lock().await;
         if let Some(pending) = &state.pending {
@@ -720,6 +749,28 @@ mod tests {
         assert_eq!(generic.code, "client_error");
         assert!(generic.action.contains("execution log"));
         assert!(download_diagnostic("downloading").is_none());
+    }
+
+    #[tokio::test]
+    async fn token_preflight_requires_an_authenticated_api_response() {
+        for (status, body, ready) in [
+            (403, "Forbidden", false),
+            (200, "<html>login</html>", false),
+            (200, "v5.3.0", true),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/api/v2/app/version"))
+                .and(header(
+                    "authorization",
+                    "Bearer qbt_0123456789012345678901234567",
+                ))
+                .respond_with(ResponseTemplate::new(status).set_body_string(body))
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(test_client(&server).check_submission().await.is_ok(), ready);
+        }
     }
 
     #[tokio::test]

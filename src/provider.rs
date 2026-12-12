@@ -128,6 +128,7 @@ pub enum ProviderFailureKind {
     RateLimited,
     HardBlocked,
     Authentication,
+    Entitlement,
     Transient,
     Permanent,
 }
@@ -229,7 +230,8 @@ impl ProviderRequestError {
             Self::Upstream {
                 kind: ProviderFailureKind::RateLimited
                     | ProviderFailureKind::HardBlocked
-                    | ProviderFailureKind::Authentication,
+                    | ProviderFailureKind::Authentication
+                    | ProviderFailureKind::Entitlement,
                 ..
             }
         )
@@ -370,6 +372,20 @@ impl ProviderGovernor {
                         background_minimum_interval_ms,
                         max_concurrency,
                     });
+            // Upgrade the persisted pre-entitlement classification once. Manual
+            // resume changes the state to half-open and permits a fresh probe.
+            if definition.id == "lastfm"
+                && stored.state == ProviderCircuitState::Available
+                && stored
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.starts_with("Last.fm error 33:"))
+            {
+                stored.state = ProviderCircuitState::Blocked;
+                stored.reason_code = Some("entitlement_required".into());
+                stored.consecutive_failures = 1;
+                stored.retry_at = None;
+            }
             stored.display_name.clone_from(&definition.display_name);
             stored.kind.clone_from(&definition.kind);
             stored.minimum_interval_ms = minimum_interval_ms;
@@ -502,6 +518,10 @@ impl ProviderGovernor {
                 .map_err(|_| ProviderRequestError::Stopped(provider.into()))?
         };
         granted
+    }
+
+    pub fn provider_ids(&self) -> impl Iterator<Item = &str> {
+        self.providers.keys().map(String::as_str)
     }
 
     pub async fn statuses(&self) -> Vec<ProviderStatus> {
@@ -834,12 +854,16 @@ impl Actor {
                         );
                         self.reject_waiters();
                     }
-                    ProviderFailureKind::HardBlocked | ProviderFailureKind::Authentication => {
+                    ProviderFailureKind::HardBlocked
+                    | ProviderFailureKind::Authentication
+                    | ProviderFailureKind::Entitlement => {
                         self.stored.consecutive_failures =
                             self.stored.consecutive_failures.saturating_add(1);
                         self.stored.state = ProviderCircuitState::Blocked;
                         self.stored.reason_code = Some(
-                            if failure.kind == ProviderFailureKind::Authentication {
+                            if failure.kind == ProviderFailureKind::Entitlement {
+                                "entitlement_required"
+                            } else if failure.kind == ProviderFailureKind::Authentication {
                                 "authentication_failed"
                             } else {
                                 "hard_blocked"
@@ -1255,6 +1279,46 @@ mod tests {
             .await
             .expect("actor must shut down without a sender cycle")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn entitlement_block_survives_restart_until_explicit_resume() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("pro.sqlite"))
+            .await
+            .unwrap();
+        let preferences = ApiPreferences::default();
+        let new =
+            || ProviderGovernor::new(db.clone(), vec![ProviderDefinition::lastfm()], &preferences);
+        let governor = new().await.unwrap();
+        let result = governor
+            .execute("lastfm", RequestClass::Scheduled, || async {
+                Err::<(), _>(ProviderFailure::new(
+                    ProviderFailureKind::Entitlement,
+                    "Last.fm error 33: Pro Required",
+                ))
+            })
+            .await;
+        assert!(result.is_err());
+        let status = governor.status("lastfm").await.unwrap();
+        assert_eq!(status.reason_code.as_deref(), Some("entitlement_required"));
+        drop(governor);
+        let governor = new().await.unwrap();
+        assert!(matches!(
+            governor
+                .execute("lastfm", RequestClass::Scheduled, || async { Ok(()) })
+                .await,
+            Err(ProviderRequestError::Unavailable { retry_at: None, .. })
+        ));
+        governor.resume("lastfm").await.unwrap();
+        governor
+            .execute("lastfm", RequestClass::Scheduled, || async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            governor.status("lastfm").await.unwrap().state,
+            ProviderCircuitState::Available
+        );
     }
 
     #[tokio::test]

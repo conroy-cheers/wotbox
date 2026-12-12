@@ -160,6 +160,20 @@ pub async fn spawn_background_workers(state: Arc<AppState>) -> Result<Background
     let claim_lock = Arc::new(Mutex::new(()));
     let mut handles = Vec::new();
     let mut owners = Vec::new();
+    let db = state.db.clone();
+    let mut scheduler_stop = stop_receiver.clone();
+    handles.push(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = scheduler_stop.changed() => break,
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {
+                    if let Err(error) = reconcile_schedules(&db).await {
+                        tracing::error!(%error, "recurring schedule reconciliation failed");
+                    }
+                }
+            }
+        }
+    }));
     for (index, lane) in WORKER_LANES.into_iter().enumerate() {
         let worker_state = state.clone();
         let worker_stop = stop_receiver.clone();
@@ -400,7 +414,71 @@ pub async fn enqueue_single_coverage(
     .await
 }
 
+// The schedule owns recurrence. Each job row holds one bounded execution,
+// including its retry budget and durable continuation. Only current keys
+// are registered, so superseded matcher versions cannot come back to life.
+pub(crate) struct Schedule {
+    pub key: String,
+    pub kind: &'static str,
+    priority: i64,
+    pub interval: u64,
+}
+
+pub(crate) fn schedules() -> [Schedule; 4] {
+    [
+        Schedule {
+            key: "reconcile-library-store:v1".into(),
+            kind: RECONCILE_LIBRARY_STORE,
+            priority: -10,
+            interval: 300,
+        },
+        Schedule {
+            key: "reconcile-library-admissions:v1".into(),
+            kind: RECONCILE_LIBRARY_ADMISSIONS,
+            priority: -11,
+            interval: 300,
+        },
+        Schedule {
+            key: "enrich-library-artists:v1".into(),
+            kind: ENRICH_LIBRARY_ARTISTS,
+            priority: -15,
+            interval: 60,
+        },
+        Schedule {
+            key: format!("match-download-releases:v{MATCHER_VERSION}"),
+            kind: MATCH_DOWNLOAD_RELEASES,
+            priority: 15,
+            interval: 300,
+        },
+    ]
+}
+
+async fn reconcile_schedules(db: &crate::db::Database) -> Result<()> {
+    for schedule in schedules() {
+        if let Some(job) = db.background_job_by_key(&schedule.key).await?
+            && job.state != crate::model::BackgroundJobState::Failed
+        {
+            continue;
+        }
+        db.enqueue_background_job(EnqueueBackgroundJob {
+            deduplication_key: &schedule.key,
+            kind: schedule.kind,
+            payload: json!({}),
+            provider_id: None,
+            lane: "maintenance",
+            priority: schedule.priority,
+            max_attempts: 20,
+            next_run_at: None,
+            parent_id: None,
+            recurring_interval_seconds: Some(schedule.interval),
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 async fn bootstrap_jobs(state: &Arc<AppState>) -> Result<()> {
+    reconcile_schedules(&state.db).await?;
     state
         .db
         .prune_background_jobs(ChronoDuration::days(30))
@@ -422,22 +500,7 @@ async fn bootstrap_jobs(state: &Arc<AppState>) -> Result<()> {
         },
     )
     .await?;
-    enqueue(
-        state,
-        EnqueueBackgroundJob {
-            deduplication_key: "reconcile-library-store:v1",
-            kind: RECONCILE_LIBRARY_STORE,
-            payload: json!({}),
-            provider_id: None,
-            lane: "maintenance",
-            priority: -10,
-            max_attempts: 20,
-            next_run_at: None,
-            parent_id: None,
-            recurring_interval_seconds: Some(300),
-        },
-    )
-    .await?;
+
     enqueue(
         state,
         EnqueueBackgroundJob {
@@ -457,54 +520,7 @@ async fn bootstrap_jobs(state: &Arc<AppState>) -> Result<()> {
         },
     )
     .await?;
-    enqueue(
-        state,
-        EnqueueBackgroundJob {
-            deduplication_key: "reconcile-library-admissions:v1",
-            kind: RECONCILE_LIBRARY_ADMISSIONS,
-            payload: json!({}),
-            provider_id: None,
-            lane: "maintenance",
-            priority: -11,
-            max_attempts: 20,
-            next_run_at: None,
-            parent_id: None,
-            recurring_interval_seconds: Some(300),
-        },
-    )
-    .await?;
-    enqueue(
-        state,
-        EnqueueBackgroundJob {
-            deduplication_key: "enrich-library-artists:v1",
-            kind: ENRICH_LIBRARY_ARTISTS,
-            payload: json!({}),
-            provider_id: None,
-            lane: "maintenance",
-            priority: -15,
-            max_attempts: 20,
-            next_run_at: None,
-            parent_id: None,
-            recurring_interval_seconds: Some(60),
-        },
-    )
-    .await?;
-    enqueue(
-        state,
-        EnqueueBackgroundJob {
-            deduplication_key: &format!("match-download-releases:v{MATCHER_VERSION}"),
-            kind: MATCH_DOWNLOAD_RELEASES,
-            payload: json!({}),
-            provider_id: None,
-            lane: "maintenance",
-            priority: 15,
-            max_attempts: 20,
-            next_run_at: None,
-            parent_id: None,
-            recurring_interval_seconds: Some(300),
-        },
-    )
-    .await?;
+
     let mut ops_offset = 0_i64;
     for link in state.db.due_links(100_000).await? {
         if let Some(tracker) = link.tracker {
@@ -620,13 +636,15 @@ async fn run_claimed_job(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     heartbeat.tick().await;
     let mut stopping = false;
-    let mut lease_deadline = Instant::now() + LEASE_DURATION;
+    let started = Instant::now();
+    let mut lease_deadline = started + LEASE_DURATION;
     let outcome = loop {
         tokio::select! {
             outcome = &mut operation.handle => {
                 break outcome.unwrap_or_else(|error| Err(anyhow!("job operation task failed: {error}")));
             }
             _ = tokio::time::sleep_until(lease_deadline) => {
+                tracing::warn!(job_id = %job.id, kind = %job.kind, elapsed_ms = started.elapsed().as_millis(), "job lease deadline elapsed");
                 operation.handle.abort();
                 let _ = (&mut operation.handle).await;
                 return;
@@ -644,8 +662,14 @@ async fn run_claimed_job(
                         Some("Working"),
                     ),
                 ).await {
-                    Ok(Ok(true)) => lease_deadline = heartbeat_started + LEASE_DURATION,
+                    Ok(Ok(true)) => {
+                        let latency_ms = heartbeat_started.elapsed().as_millis();
+                        tracing::debug!(job_id = %job.id, latency_ms, "job heartbeat");
+                        if latency_ms > 1000 { tracing::warn!(job_id = %job.id, latency_ms, "slow job heartbeat"); }
+                        lease_deadline = heartbeat_started + LEASE_DURATION;
+                    },
                     Ok(Ok(false)) => {
+                        tracing::warn!(job_id = %job.id, kind = %job.kind, elapsed_ms = started.elapsed().as_millis(), "job lease revoked");
                         operation.handle.abort();
                         let _ = (&mut operation.handle).await;
                         return;
@@ -674,6 +698,7 @@ async fn run_claimed_job(
         Ok(outcome) => outcome,
         Err(error) => classify_error(state, &job, error).await,
     };
+    tracing::debug!(job_id = %job.id, kind = %job.kind, elapsed_ms = started.elapsed().as_millis(), "job execution finished");
     let terminal_download_failure = match &outcome {
         JobOutcome::Fail { code, message } => Some((*code, message.as_str())),
         JobOutcome::Retry {
@@ -822,7 +847,7 @@ async fn execute_job(
         PROCESS_IMPORT => process_import(state, &job.payload, lease).await,
         REFRESH_ARTIST_CATALOG => refresh_artist_catalog(state, &job.payload).await,
         MATCH_DOWNLOAD_RELEASES => match_download_releases(state).await,
-        RECONCILE_LIBRARY_STORE => reconcile_library_store(state).await,
+        RECONCILE_LIBRARY_STORE => reconcile_library_store(state, job, lease).await,
         RECONCILE_LIBRARY_ADMISSIONS => reconcile_library_admissions(state).await,
         MATERIALIZE_LIBRARY_ASSET => materialize_library_asset(state, job).await,
         kind => Err(anyhow!("unknown background job kind {kind}")),
@@ -1029,14 +1054,56 @@ async fn refresh_artist_catalog(state: &Arc<AppState>, payload: &Value) -> Resul
     Ok(JobOutcome::Complete)
 }
 
-async fn reconcile_library_store(state: &Arc<AppState>) -> Result<JobOutcome> {
-    for (tracker, artist_id) in state.db.library_artist_catalogs_due(25).await? {
-        enqueue_artist_catalog_refresh(state, &tracker, artist_id, false, false).await?;
-    }
-    state.db.reconcile_library_asset_references().await?;
-    for source_url in state.db.library_artwork_sources(500).await? {
-        state.db.ensure_library_asset(&source_url).await?;
-    }
+async fn reconcile_library_store(
+    state: &Arc<AppState>,
+    job: &StoredBackgroundJob,
+    lease: WorkLease<'_>,
+) -> Result<JobOutcome> {
+    let phase = job
+        .payload
+        .get("phase")
+        .and_then(Value::as_str)
+        .unwrap_or("artists");
+    let started = Instant::now();
+    let next = match phase {
+        "artists" => {
+            for (tracker, artist_id) in state.db.library_artist_catalogs_due(25).await? {
+                enqueue_artist_catalog_refresh(state, &tracker, artist_id, false, false).await?;
+            }
+            "release"
+        }
+        "release" | "artist" | "catalog" => {
+            state.db.reconcile_reference_kind(phase).await?;
+            match phase {
+                "release" => "artist",
+                "artist" => "catalog",
+                _ => "artwork",
+            }
+        }
+        "artwork" => {
+            for source_url in state.db.library_artwork_sources(100).await? {
+                state.db.ensure_library_asset(&source_url).await?;
+            }
+            "prune"
+        }
+        "prune" => return prune_library_store(state).await,
+        _ => anyhow::bail!("unknown store reconciliation phase"),
+    };
+    state.db.checkpoint_store_batch(lease.key(), next).await?;
+    tracing::info!(
+        phase,
+        elapsed_ms = started.elapsed().as_millis(),
+        "library maintenance batch finished"
+    );
+    Ok(JobOutcome::Retry {
+        delay: Duration::from_millis(250),
+        increment_attempt: false,
+        code: "store_batch_remaining",
+        message: format!("Next library batch is {next}"),
+    })
+}
+
+async fn prune_library_store(state: &Arc<AppState>) -> Result<JobOutcome> {
     let unreferenced = state
         .db
         .prune_unreferenced_library_assets(Utc::now() - ChronoDuration::days(30), 100)
@@ -2271,7 +2338,10 @@ async fn classify_error(
                 };
             }
             ProviderRequestError::Upstream {
-                kind: ProviderFailureKind::Authentication | ProviderFailureKind::HardBlocked,
+                kind:
+                    ProviderFailureKind::Authentication
+                    | ProviderFailureKind::HardBlocked
+                    | ProviderFailureKind::Entitlement,
                 ..
             } => {
                 return JobOutcome::Wait {

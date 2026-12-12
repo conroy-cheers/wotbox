@@ -1041,6 +1041,7 @@ fn lastfm_failure(
             .and_then(Value::as_str)
             .unwrap_or("request failed");
         let kind = match code {
+            33 => ProviderFailureKind::Entitlement,
             29 => ProviderFailureKind::RateLimited,
             10 | 26 => ProviderFailureKind::Authentication,
             11 | 16 => ProviderFailureKind::Transient,
@@ -3400,6 +3401,22 @@ mod tests {
         let error =
             validate_channel_refresh(&channel, true).expect_err("refresh requires username");
         assert!(error.to_string().contains("username"));
+    }
+
+    #[test]
+    fn lastfm_pro_required_blocks_the_channel() {
+        let failure = lastfm_failure(
+            "user.getTopArtists",
+            &[],
+            reqwest::StatusCode::FORBIDDEN,
+            None,
+            &json!({"error": 33, "message": "Pro Required"}),
+        )
+        .unwrap();
+        assert_eq!(
+            failure.kind,
+            crate::provider::ProviderFailureKind::Entitlement
+        );
     }
 
     #[test]

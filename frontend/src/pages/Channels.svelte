@@ -133,7 +133,11 @@
           <div class="error-panel compact">
             {overview.channel.lastError}
             {#if overview.channel.failureCount}
-              <small>Retry {overview.channel.nextRefreshAt ? relativeTime(overview.channel.nextRefreshAt) : "pending"} · attempt {overview.channel.failureCount + 1}</small>
+              {#if overview.channel.nextRefreshAt}
+                <small>Retry {relativeTime(overview.channel.nextRefreshAt)} · attempt {overview.channel.failureCount + 1}</small>
+              {:else if overview.channel.enabled}
+                <small>Check access and resume the provider in Preferences.</small>
+              {/if}
             {/if}
           </div>
         {/if}
@@ -163,7 +167,7 @@
         {#if overview.latestPack}
           <a class="latest-pack" href={appPath(`/channels/${overview.channel.id}/packs/${overview.latestPack.id}`)}>
             <span>
-              <strong>{overview.latestPack.sourceTitle}</strong>
+              <strong>{overview.channel.failureCount ? 'Stale · ' : ''}{overview.latestPack.sourceTitle}</strong>
               <small>{relativeTime(overview.latestPack.createdAt)} · {overview.latestPack.decision}</small>
             </span>
             <span class="pack-metrics">

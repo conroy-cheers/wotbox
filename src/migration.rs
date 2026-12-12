@@ -52,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(PhysicalImportTargets),
             Box::new(StagedLibraryProjection),
             Box::new(LibraryStatusRevision),
+            Box::new(IndexedCatalogAdmissions),
         ]
     }
 }
@@ -2016,67 +2017,20 @@ const ADMISSION_DEPENDENCIES: &[(&str, &str, &str)] = &[
 impl MigrationTrait for DirtyLibraryAdmissions {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let connection = manager.get_connection();
-        connection.execute_unprepared(r#"
+        connection
+            .execute_unprepared(
+                r#"
             CREATE TABLE library_admission_dirty (release_id TEXT PRIMARY KEY);
-            CREATE VIEW library_admission_asset_dependencies AS
-                SELECT ref.source_url, ref.owner_id AS release_id FROM library_asset_references ref
-                 WHERE ref.owner_kind = 'release'
-                UNION ALL
-                SELECT ref.source_url, credit.release_id FROM library_asset_references ref
-                  JOIN canonical_release_credits credit ON credit.artist_id = ref.owner_id
-                   AND credit.role = 'primary'
-                 WHERE ref.owner_kind = 'artist'
-                UNION ALL
-                SELECT ref.source_url, credit.release_id FROM library_asset_references ref
-                  JOIN artist_sources artist
-                    ON instr(ref.owner_id, lower(artist.tracker) || ':' || artist.artist_id || ':') = 1
-                  JOIN canonical_release_credits credit ON credit.artist_id = artist.canonical_artist_id
-                   AND credit.role = 'primary'
-                 WHERE ref.owner_kind = 'catalog';
             CREATE TRIGGER wake_dirty_admission AFTER INSERT ON library_admission_dirty
             BEGIN
               UPDATE background_jobs SET next_run_at = NULL
                WHERE deduplication_key = 'reconcile-library-admissions:v1'
                  AND state IN ('pending', 'retrying') AND next_run_at IS NOT NULL;
             END;
-        "#).await?;
-        for (table, fields, query) in ADMISSION_DEPENDENCIES {
-            for (name, event, rows) in [
-                ("insert", "INSERT".to_owned(), &["NEW"][..]),
-                ("update", format!("UPDATE OF {fields}"), &["OLD", "NEW"][..]),
-                ("delete", "DELETE".to_owned(), &["OLD"][..]),
-            ] {
-                let queries = rows.iter().map(|row| format!(
-                    "INSERT INTO library_admission_dirty(release_id)
-                     SELECT dependency.release_id FROM ({}) AS dependency
-                      WHERE dependency.release_id IS NOT NULL AND EXISTS (
-                         SELECT 1 FROM download_release_links link
-                          WHERE link.release_id = dependency.release_id AND link.library_added_at IS NOT NULL
-                         UNION ALL SELECT 1 FROM library_admissions admitted
-                          WHERE admitted.release_id = dependency.release_id LIMIT 1
-                      ) ON CONFLICT(release_id) DO NOTHING;",
-                    query.replace("$row", row),
-                )).collect::<Vec<_>>().join("\n");
-                let guard = if name == "update" {
-                    format!(
-                        "WHEN {}",
-                        fields
-                            .split(", ")
-                            .map(|field| format!("OLD.{field} IS NOT NEW.{field}"))
-                            .collect::<Vec<_>>()
-                            .join(" OR ")
-                    )
-                } else {
-                    String::new()
-                };
-                connection
-                    .execute_unprepared(&format!(
-                    "CREATE TRIGGER dirty_admission_{table}_{name} AFTER {event} ON {table} {guard}
-                     BEGIN {queries} END;"
-                ))
-                    .await?;
-            }
-        }
+        "#,
+            )
+            .await?;
+        install_admission_dependencies(manager, false).await?;
         Ok(())
     }
 
@@ -2096,6 +2050,135 @@ impl MigrationTrait for DirtyLibraryAdmissions {
             )
             .await?;
         Ok(())
+    }
+}
+
+// Catalog keys are lower(tracker):artist_id:group_id. Removing only the
+// trailing integer retains the delimiter, including for overlapping IDs.
+// Match the expression index exactly. The previous instr() forced a scan
+// of artist sources for *every* row changed under the SQLite writer lock.
+const INDEXED_REFERENCE_DEPENDENCY: &str = "
+         SELECT $row.owner_id AS release_id WHERE $row.owner_kind = 'release'
+         UNION ALL SELECT release_id FROM canonical_release_credits
+             WHERE artist_id = $row.owner_id AND role = 'primary' AND $row.owner_kind = 'artist'
+         UNION ALL SELECT credit.release_id FROM artist_sources artist
+             CROSS JOIN canonical_release_credits credit ON credit.artist_id = artist.canonical_artist_id
+              AND credit.role = 'primary'
+             WHERE $row.owner_kind = 'catalog'
+              AND lower(artist.tracker) || ':' || artist.artist_id || ':' = rtrim($row.owner_id, '-0123456789')";
+
+async fn install_admission_dependencies(
+    manager: &SchemaManager<'_>,
+    indexed: bool,
+) -> Result<(), DbErr> {
+    let connection = manager.get_connection();
+    let (join, predicate) = if indexed {
+        (
+            "CROSS JOIN",
+            "lower(artist.tracker) || ':' || artist.artist_id || ':' = rtrim(ref.owner_id, '-0123456789')",
+        )
+    } else {
+        (
+            "JOIN",
+            "instr(ref.owner_id, lower(artist.tracker) || ':' || artist.artist_id || ':') = 1",
+        )
+    };
+    connection.execute_unprepared(&format!(r#"
+            CREATE VIEW library_admission_asset_dependencies AS
+                SELECT ref.source_url, ref.owner_id AS release_id FROM library_asset_references ref
+                 WHERE ref.owner_kind = 'release'
+                UNION ALL
+                SELECT ref.source_url, credit.release_id FROM library_asset_references ref
+                  JOIN canonical_release_credits credit ON credit.artist_id = ref.owner_id
+                   AND credit.role = 'primary'
+                 WHERE ref.owner_kind = 'artist'
+                UNION ALL
+                SELECT ref.source_url, credit.release_id FROM library_asset_references ref
+                  {join} artist_sources artist ON {predicate}
+                  {join} canonical_release_credits credit ON credit.artist_id = artist.canonical_artist_id
+                   AND credit.role = 'primary'
+                 WHERE ref.owner_kind = 'catalog';
+    "#)).await?;
+    for (table, fields, query) in ADMISSION_DEPENDENCIES {
+        if indexed && *table != "library_asset_references" {
+            continue;
+        }
+        let query = if indexed {
+            INDEXED_REFERENCE_DEPENDENCY
+        } else {
+            query
+        };
+        for (name, event, rows) in [
+            ("insert", "INSERT".to_owned(), &["NEW"][..]),
+            ("update", format!("UPDATE OF {fields}"), &["OLD", "NEW"][..]),
+            ("delete", "DELETE".to_owned(), &["OLD"][..]),
+        ] {
+            let queries = rows.iter().map(|row| format!(
+                    "INSERT INTO library_admission_dirty(release_id)
+                     SELECT dependency.release_id FROM ({}) AS dependency
+                      WHERE dependency.release_id IS NOT NULL AND EXISTS (
+                         SELECT 1 FROM download_release_links link
+                          WHERE link.release_id = dependency.release_id AND link.library_added_at IS NOT NULL
+                         UNION ALL SELECT 1 FROM library_admissions admitted
+                          WHERE admitted.release_id = dependency.release_id LIMIT 1
+                      ) ON CONFLICT(release_id) DO NOTHING;",
+                    query.replace("$row", row),
+                )).collect::<Vec<_>>().join("\n");
+            let guard = if name == "update" {
+                format!(
+                    "WHEN {}",
+                    fields
+                        .split(", ")
+                        .map(|field| format!("OLD.{field} IS NOT NEW.{field}"))
+                        .collect::<Vec<_>>()
+                        .join(" OR ")
+                )
+            } else {
+                String::new()
+            };
+            connection
+                .execute_unprepared(&format!(
+                    "CREATE TRIGGER dirty_admission_{table}_{name} AFTER {event} ON {table} {guard}
+                     BEGIN {queries} END;"
+                ))
+                .await?;
+        }
+    }
+
+    Ok(())
+}
+
+struct IndexedCatalogAdmissions;
+
+impl MigrationName for IndexedCatalogAdmissions {
+    fn name(&self) -> &str {
+        "m20261213_000031_indexed_catalog_admissions"
+    }
+}
+
+#[async_trait]
+impl MigrationTrait for IndexedCatalogAdmissions {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "
+            CREATE INDEX idx_artist_sources_catalog_prefix
+                ON artist_sources(lower(tracker) || ':' || artist_id || ':');
+            DROP VIEW library_admission_asset_dependencies;
+            DROP TRIGGER dirty_admission_library_asset_references_insert;
+            DROP TRIGGER dirty_admission_library_asset_references_update;
+            DROP TRIGGER dirty_admission_library_asset_references_delete;
+        ",
+            )
+            .await?;
+        install_admission_dependencies(manager, true).await
+    }
+
+    async fn down(&self, _manager: &SchemaManager) -> Result<(), DbErr> {
+        Err(DbErr::Custom(
+            "Restore the pre-upgrade snapshot for schema 30".into(),
+        ))
     }
 }
 

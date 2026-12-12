@@ -272,8 +272,13 @@ async fn download_client_observer(
                     pending = Some((started_at, delta));
                 }
                 Err(error) => {
-                    if let Some(ProviderRequestError::Deferred { retry_at, .. }) =
-                        error.downcast_ref::<ProviderRequestError>()
+                    if let Some(
+                        ProviderRequestError::Deferred { retry_at, .. }
+                        | ProviderRequestError::Unavailable {
+                            retry_at: Some(retry_at),
+                            ..
+                        },
+                    ) = error.downcast_ref::<ProviderRequestError>()
                     {
                         delay = (*retry_at - Utc::now())
                             .to_std()

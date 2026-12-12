@@ -142,3 +142,39 @@ Use the normal HTTP handlers, real SQLite migrations, worker claim path, and gov
 | Upgrade | Rehearse migration twice on copies containing partial decisions, unknown token attempts, active leases, aliases and staged files. Compare counts and identities plus actual pending effects. Restart at each backfill checkpoint and verify bootstrap dispatches only authorized work |
 
 Start implementation with the pack/submit/import transaction and recovery tests. They establish who can authorize work and what a retry may do. Client synchronization and queue changes can then use those contracts. Projection and UI changes can ship independently once the event and revision contracts exist.
+
+## Recovery and operations
+
+A schedule is identified by its versioned deduplication key. The application
+declares the active keys in `background::schedules`. SQLite persists the next
+run, interval, failure information, lease and continuation in the existing job
+row. Startup and a 30-second reconciliation loop create missing executions and
+rearm failed executions with a new retry budget. The next execution starts no
+earlier than one interval after failure. Retired versions and one-shot failures
+are excluded. Explicitly cancelled records remain cancelled while retained.
+
+Store maintenance checkpoints a leased phase in the job payload. Catalog
+refresh discovery, release references, artist references, catalog references,
+artwork enqueueing and pruning run in order. Each reference phase compares
+only its own domain and commits changes in batches of 250. Following a crash,
+the worker can repeat the unfinished phase and skip committed differences.
+The last phase completes the cycle and clears the checkpoint. A stale owner
+cannot advance the checkpoint. Check the journal for batch duration, slow
+heartbeats and lease loss. Debug logging also includes successful heartbeat
+latency and per-execution duration.
+
+The qBittorrent observer respects the governor's retry deadline. Token-bearing
+torrent fetches probe the destination's authenticated version endpoint through
+the download lane before marking dispatch. A service failure after that check
+is still possible. Staged replay and uncertain token charges retain the normal
+submission recovery rules.
+
+Schema 31 indexes the catalog artist prefix used by artwork admission. A
+catalog reference key has the form `tracker:artist_id:group_id`. The database
+removes the final decimal group ID and looks up the remaining prefix, including
+the trailing separator, in `idx_artist_sources_catalog_prefix`. Keep the index,
+reference triggers and asset-dependency view in sync when changing that format.
+A prefix scan inside each row trigger can hold SQLite's writer lock longer than
+a job lease. Artist discovery and catalog references begin from held releases,
+then look up credits and artist sources by key. For a rollback to schema 30
+restore the stopped service's pre-upgrade snapshot together with the old binary.

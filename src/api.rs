@@ -269,6 +269,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health/live", get(live))
         .route("/health/ready", get(ready))
+        .route("/health/operations", get(operations))
         .route("/api/openapi.json", get(openapi))
         .route("/api/v1/config", get(public_config))
         .route("/api/v1/events", get(events))
@@ -898,6 +899,114 @@ async fn ready(State(state): State<Arc<AppState>>) -> Result<Json<Health>, AppEr
     }))
 }
 
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Operations {
+    status: &'static str,
+    clients: BTreeMap<String, ClientHealth>,
+    maintenance: Vec<ScheduleHealth>,
+    provider_issues: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ClientHealth {
+    last_scan_at: Option<chrono::DateTime<Utc>>,
+    inventory_stale: bool,
+    submission_available: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ScheduleHealth {
+    kind: &'static str,
+    state: Option<crate::model::BackgroundJobState>,
+    next_run_at: Option<chrono::DateTime<Utc>>,
+    last_error_code: Option<String>,
+    overdue: bool,
+    exhausted: bool,
+}
+
+#[utoipa::path(get, path = "/health/operations", responses((status = 200, body = Operations)))]
+async fn operations(State(state): State<Arc<AppState>>) -> Result<Json<Operations>, AppError> {
+    use crate::model::{BackgroundJobState as Job, ProviderCircuitState as Circuit};
+    let now = Utc::now();
+    // Read committed state even while a provider actor is waiting for a write permit.
+    let mut providers = Vec::new();
+    for id in state.providers.provider_ids() {
+        if let Some(provider) = state.db.provider_state(id).await? {
+            providers.push(provider);
+        }
+    }
+    let provider_issues: BTreeMap<_, _> = providers
+        .iter()
+        .filter(|p| p.state != Circuit::Available)
+        .map(|p| {
+            (
+                p.id.clone(),
+                p.reason_code
+                    .clone()
+                    .unwrap_or_else(|| p.state.as_str().into()),
+            )
+        })
+        .collect();
+    let mut clients = BTreeMap::new();
+    for name in state.download_clients.keys() {
+        let last_scan_at = state.db.client_scan_time(name).await?;
+        let submission_available = providers.iter().any(|p| {
+            p.id == format!("qbittorrent:{name}")
+                && p.state == Circuit::Available
+                && p.last_success_at
+                    .is_some_and(|t| now - t < ChronoDuration::minutes(2))
+                && p.last_failure_at
+                    .is_none_or(|t| Some(t) < p.last_success_at)
+        });
+        clients.insert(
+            name.clone(),
+            ClientHealth {
+                last_scan_at,
+                submission_available,
+                inventory_stale: last_scan_at.is_none_or(|t| now - t > ChronoDuration::minutes(10)),
+            },
+        );
+    }
+    let mut maintenance = Vec::new();
+    for schedule in background::schedules() {
+        let job = state.db.background_job_by_key(&schedule.key).await?;
+        let grace = ChronoDuration::seconds(schedule.interval as i64);
+        let overdue = job.as_ref().is_none_or(|j| match j.state {
+            Job::Running => j.lease_until.is_none_or(|deadline| deadline <= now),
+            Job::Pending | Job::Retrying => j.next_run_at.unwrap_or(j.updated_at) + grace < now,
+            _ => true,
+        });
+        maintenance.push(ScheduleHealth {
+            kind: schedule.kind,
+            state: job.as_ref().map(|j| j.state),
+            next_run_at: job.as_ref().and_then(|j| j.next_run_at),
+            last_error_code: job.as_ref().and_then(|j| j.last_error_code.clone()),
+            overdue,
+            exhausted: job.is_some_and(|j| {
+                j.state == Job::Failed
+                    || (j.finished_at.is_some()
+                        && j.last_error_code.is_some()
+                        && j.attempts == 0
+                        && j.deferrals == 0)
+            }),
+        });
+    }
+    let degraded = !provider_issues.is_empty()
+        || clients
+            .values()
+            .any(|c| c.inventory_stale || !c.submission_available)
+        || maintenance.iter().any(|s| s.overdue || s.exhausted);
+    Ok(Json(Operations {
+        status: if degraded { "degraded" } else { "ok" },
+        clients,
+        maintenance,
+        provider_issues,
+    }))
+}
+
 async fn openapi() -> Json<Value> {
     Json(serde_json::to_value(ApiDoc::openapi()).expect("serialize OpenAPI"))
 }
@@ -921,7 +1030,7 @@ async fn channels(
 ) -> Result<Json<Vec<ChannelOverview>>, AppError> {
     let mut result = Vec::new();
     for mut config in state.db.list_channels().await? {
-        hydrate_channel_config(&state, &mut config)?;
+        hydrate_channel_config(&state, &mut config).await?;
         let recent_packs = state.db.list_channel_packs(&config.id, 8, 0).await?;
         result.push(ChannelOverview {
             active_run: state.db.active_channel_run(&config.id).await?,
@@ -985,7 +1094,7 @@ async fn update_channel(
     channel::validate_channel(&requested, state.lastfm_api_key.is_some())
         .map_err(|error| AppError::bad_request("invalid_channel", error))?;
     state.db.put_channel(&requested).await?;
-    hydrate_channel_config(&state, &mut requested)?;
+    hydrate_channel_config(&state, &mut requested).await?;
     Ok(Json(requested))
 }
 
@@ -999,6 +1108,12 @@ async fn refresh_channel(
         .get_channel(&id)
         .await?
         .ok_or_else(|| AppError::not_found("channel_not_found", "Channel was not found"))?;
+    if channel_blocked(&state, &config).await {
+        return Err(AppError::unavailable(
+            "provider_blocked",
+            "Check Last.fm access and resume the provider in Preferences",
+        ));
+    }
     channel::validate_channel_refresh(&config, state.lastfm_api_key.is_some())
         .map_err(|error| AppError::bad_request("invalid_channel", error))?;
     let run = start_channel_run(state, config, ChannelRunTrigger::Manual).await?;
@@ -1458,10 +1573,27 @@ async fn load_open_pack(
     Ok(pack)
 }
 
-fn hydrate_channel_config(state: &AppState, channel: &mut ChannelConfig) -> Result<(), AppError> {
+async fn channel_blocked(state: &AppState, channel: &ChannelConfig) -> bool {
+    use crate::model::ProviderCircuitState::{Blocked, Paused};
+    matches!(channel.kind, ChannelKind::Lastfm)
+        && state
+            .providers
+            .status("lastfm")
+            .await
+            .is_some_and(|provider| matches!(provider.state, Blocked | Paused))
+}
+
+async fn hydrate_channel_config(
+    state: &AppState,
+    channel: &mut ChannelConfig,
+) -> Result<(), AppError> {
     channel.credential_configured =
         !matches!(channel.kind, ChannelKind::Lastfm) || state.lastfm_api_key.is_some();
-    channel.next_refresh_at = channel::next_refresh_at(channel, Utc::now()).ok();
+    channel.next_refresh_at = if channel_blocked(state, channel).await {
+        None
+    } else {
+        channel::next_refresh_at(channel, Utc::now()).ok()
+    };
     Ok(())
 }
 
@@ -1470,6 +1602,12 @@ async fn start_channel_run(
     config: ChannelConfig,
     trigger: ChannelRunTrigger,
 ) -> Result<ChannelRun, AppError> {
+    if channel_blocked(&state, &config).await {
+        return Err(AppError::unavailable(
+            "provider_blocked",
+            "Check Last.fm access and resume the provider in Preferences",
+        ));
+    }
     channel::validate_channel_refresh(&config, state.lastfm_api_key.is_some())
         .map_err(|error| AppError::bad_request("invalid_channel", error))?;
     let run = state
@@ -4560,6 +4698,7 @@ pub fn spawn_channel_scheduler(
             for config in channels {
                 let due = channel::channel_is_due(&config, Utc::now()).unwrap_or(false);
                 if !due
+                    || channel_blocked(&state, &config).await
                     || state
                         .db
                         .active_channel_run(&config.id)
@@ -6065,7 +6204,7 @@ fn truncate(value: &str, max: usize) -> String {
 #[derive(OpenApi)]
 #[openapi(
     paths(
-        live, ready, preferences, update_preferences, providers, pause_provider, resume_provider,
+        live, ready, operations, preferences, update_preferences, providers, pause_provider, resume_provider,
         plex_status, scan_plex,
         background_jobs, cancel_background_job, retry_background_job,
         account, accounts, search, release, cross_seed_plans, downloads, imports, download_detail_compatibility, create_download,
@@ -6076,7 +6215,7 @@ fn truncate(value: &str, max: usize) -> String {
         accept_channel_pack, reject_channel_pack
     ),
     components(schemas(
-        Health, Account, crate::model::TrackerAccount, Provenance, RuntimePreferences,
+        Health, Operations, ClientHealth, ScheduleHealth, Account, crate::model::TrackerAccount, Provenance, RuntimePreferences,
         crate::model::ImportPreferences, crate::model::ImportCleanupMode,
         crate::model::ApiPreferences, crate::model::ProviderPolicyOverride,
         crate::model::ProviderCircuitState, crate::model::ProviderQueueCounts, ProviderStatus,

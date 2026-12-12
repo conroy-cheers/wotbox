@@ -130,10 +130,16 @@ async fn stage_download_payload(path: &StdPath, bytes: Vec<u8>) -> Result<Vec<u8
 async fn fetch_and_stage_download(
     state: &AppState,
     tracker: &dyn TrackerClient,
+    client: &dyn DownloadClient,
     job: &DownloadJob,
     stage: &StdPath,
     lease: WorkLease<'_>,
 ) -> Result<Vec<u8>> {
+    // The first request can spend a token even when the info hash is unknown.
+    // Probe before entering the uncertain-dispatch state, never on staged replay.
+    if job.use_token {
+        client.check_submission().await?;
+    }
     state
         .db
         .set_submission_state(lease.key(), job.id, DownloadState::Submitting, None)
@@ -395,8 +401,15 @@ pub(crate) async fn process_download(
     } else if let Some(bytes) = payload.as_ref() {
         torrent_info_hash(bytes)?
     } else {
-        let bytes =
-            fetch_and_stage_download(state, tracker.as_ref(), &job, &stage_path, lease).await?;
+        let bytes = fetch_and_stage_download(
+            state,
+            tracker.as_ref(),
+            client.as_ref(),
+            &job,
+            &stage_path,
+            lease,
+        )
+        .await?;
         let info_hash = torrent_info_hash(&bytes)?;
         payload = Some(bytes);
         info_hash
@@ -453,7 +466,17 @@ pub(crate) async fn process_download(
 
     let bytes = match payload {
         Some(bytes) => bytes,
-        None => fetch_and_stage_download(state, tracker.as_ref(), &job, &stage_path, lease).await?,
+        None => {
+            fetch_and_stage_download(
+                state,
+                tracker.as_ref(),
+                client.as_ref(),
+                &job,
+                &stage_path,
+                lease,
+            )
+            .await?
+        }
     };
     anyhow::ensure!(
         torrent_info_hash(&bytes)?.eq_ignore_ascii_case(&info_hash),

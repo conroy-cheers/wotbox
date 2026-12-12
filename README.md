@@ -253,3 +253,18 @@ are always referenced by file path.
 ## License
 
 AGPL-3.0-only.
+
+## Operational checks
+
+`GET /health/ready` checks database readiness. Monitor the JSON body of
+`GET /health/operations` for `status: degraded` even when HTTP returns 200.
+It reports provider issues, per-client observation and submission status,
+and the current maintenance schedules. Inventory is stale after ten minutes
+without a full scan. Submission health requires a successful client request
+within two minutes with no subsequent failure and an available provider.
+Reading this endpoint makes no external calls.
+
+Last.fm error 33 blocks recommendation refreshes and leaves the previous pack
+visible as stale. Restore Pro access for the API key owner or replace the key,
+then resume Last.fm in Preferences and refresh the channel. Restarting Wotbox
+preserves the block. Ordinary transient refresh errors retain scheduled retries.

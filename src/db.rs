@@ -727,14 +727,15 @@ impl Database {
                 self.connection.get_database_backend(),
                 format!(
                     r#"
+                    WITH library_artists AS MATERIALIZED (
+                        SELECT DISTINCT credit.artist_id
+                          FROM download_release_links link
+                          CROSS JOIN canonical_release_credits credit ON credit.release_id = link.release_id
+                         WHERE link.library_added_at IS NOT NULL AND credit.role = 'primary'
+                    )
                     SELECT DISTINCT lower(source.tracker) AS tracker, source.artist_id AS artist_id
-                      FROM artist_sources source
-                      JOIN canonical_release_credits credit
-                        ON credit.artist_id = source.canonical_artist_id
-                       AND credit.role = 'primary'
-                      JOIN download_release_links link
-                        ON link.release_id = credit.release_id
-                       AND link.library_added_at IS NOT NULL
+                      FROM library_artists library
+                      CROSS JOIN artist_sources source ON source.canonical_artist_id = library.artist_id
                       LEFT JOIN tracker_snapshots snapshot
                         ON snapshot.tracker = source.tracker
                        AND snapshot.resource_kind = 'artist'
@@ -791,16 +792,20 @@ impl Database {
             .collect()
     }
 
-    pub async fn reconcile_library_asset_references(&self) -> Result<()> {
-        const WRITE_BATCH_SIZE: usize = 250;
+    #[cfg(test)]
+    async fn reconcile_library_asset_references(&self) -> Result<()> {
+        for kind in ["release", "artist", "catalog"] {
+            self.reconcile_reference_kind(kind).await?;
+        }
+        Ok(())
+    }
 
-        // Discover the complete desired closure without holding a write lock. Publishing the
-        // diff in small, independently committed statements keeps reconciliation from starving
-        // foreground reads and heartbeat updates on SQLite.
-        let rows = self
-            .connection
-            .query_all_raw(Statement::from_string(
-                self.connection.get_database_backend(),
+    pub async fn reconcile_reference_kind(&self, kind: &str) -> Result<()> {
+        const WRITE_BATCH_SIZE: usize = 250;
+        // Never delete across ownership domains. A committed diff is itself
+        // a checkpoint: after interruption only outstanding changes remain.
+        let sql = match kind {
+            "release" => {
                 r#"
                 SELECT 'release' AS owner_kind, release.id AS owner_id,
                        release.artwork AS source_url
@@ -811,8 +816,11 @@ impl Database {
                         WHERE link.release_id = release.id
                           AND link.library_added_at IS NOT NULL
                    )
-                UNION ALL
-                SELECT 'artist', artist.id, artist.artwork
+                "#
+            }
+            "artist" => {
+                r#"
+                SELECT 'artist' AS owner_kind, artist.id AS owner_id, artist.artwork AS source_url
                   FROM canonical_artists artist
                  WHERE artist.artwork LIKE 'https://%'
                    AND EXISTS (
@@ -823,25 +831,33 @@ impl Database {
                           AND credit.role = 'primary'
                           AND link.library_added_at IS NOT NULL
                    )
-                UNION ALL
-                SELECT 'catalog',
-                       lower(membership.tracker) || ':' || membership.artist_id || ':' || membership.group_id,
-                       json_extract(membership.group_json, '$.release.artwork')
-                  FROM dedupe_catalog_memberships membership
+                "#
+            }
+            "catalog" => {
+                r#"
+                WITH library_sources AS MATERIALIZED (
+                    SELECT DISTINCT source.tracker, source.artist_id
+                      FROM download_release_links link
+                      CROSS JOIN canonical_release_credits credit ON credit.release_id = link.release_id
+                      CROSS JOIN artist_sources source ON source.canonical_artist_id = credit.artist_id
+                     WHERE link.library_added_at IS NOT NULL AND credit.role = 'primary'
+                )
+                SELECT 'catalog' AS owner_kind,
+                       lower(membership.tracker) || ':' || membership.artist_id || ':' || membership.group_id AS owner_id,
+                       json_extract(membership.group_json, '$.release.artwork') AS source_url
+                  FROM library_sources source
+                  CROSS JOIN dedupe_catalog_memberships membership
+                    ON source.tracker = membership.tracker AND source.artist_id = membership.artist_id
                  WHERE json_extract(membership.group_json, '$.release.artwork') LIKE 'https://%'
-                   AND EXISTS (
-                       SELECT 1
-                         FROM artist_sources source
-                         JOIN canonical_release_credits credit
-                           ON credit.artist_id = source.canonical_artist_id
-                          AND credit.role = 'primary'
-                         JOIN download_release_links link
-                           ON link.release_id = credit.release_id
-                          AND link.library_added_at IS NOT NULL
-                        WHERE source.tracker = membership.tracker
-                          AND source.artist_id = membership.artist_id
-                   )
-                "#,
+                "#
+            }
+            _ => anyhow::bail!("unknown artwork reference domain"),
+        };
+        let rows = self
+            .connection
+            .query_all_raw(Statement::from_string(
+                self.connection.get_database_backend(),
+                sql,
             ))
             .await?;
         let desired = rows
@@ -854,6 +870,7 @@ impl Database {
             })
             .collect::<Result<HashMap<(String, String), String>>>()?;
         let existing = library_asset_reference::Entity::find()
+            .filter(library_asset_reference::Column::OwnerKind.eq(kind))
             .all(&self.connection)
             .await?
             .into_iter()
@@ -1335,6 +1352,8 @@ impl Database {
                 },
             );
         let catalog_keys = sources.values().flatten().collect::<HashSet<_>>();
+        // Materialize each membership set once. Correlated json_each scans
+        // hold the SQLite writer for the product of batch and catalog sizes.
         let catalog_identity = serde_json::to_string(
             &catalog_keys
                 .iter()
@@ -1355,9 +1374,9 @@ impl Database {
             ])
             .filter(tracker_snapshot::Column::ResourceKind.eq("artist"))
             .filter(Expr::cust_with_values(
-                "EXISTS (SELECT 1 FROM json_each(?) wanted
-                    WHERE json_extract(wanted.value, '$[0]') = tracker
-                      AND json_extract(wanted.value, '$[1]') = resource_key)",
+                "(tracker, resource_key) IN (
+                    SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]')
+                    FROM json_each(?))",
                 [catalog_identity],
             ))
             .into_tuple::<(String, String)>()
@@ -1394,8 +1413,7 @@ impl Database {
                         Condition::all()
                             .add(library_asset_reference::Column::OwnerKind.eq("catalog"))
                             .add(Expr::cust_with_values(
-                                "EXISTS (SELECT 1 FROM json_each(?) wanted
-                            WHERE substr(owner_id, 1, length(wanted.value)) = wanted.value)",
+                                "rtrim(owner_id, '-0123456789') IN (SELECT value FROM json_each(?))",
                                 [catalog_prefixes],
                             )),
                     ),
@@ -1733,7 +1751,33 @@ impl Database {
             let id = Uuid::parse_str(&model.id)?;
             let mut active = model.clone().into_active_model();
             active.kind = Set(request.kind.into());
-            active.payload_json = Set(request.payload);
+            if request.recurring_interval_seconds.is_some() && model.state == "failed" {
+                // Preserve the failure for operations and resume from the last
+                // committed batch. Do not reset running, cancelled or one-shot jobs.
+                let interval = request
+                    .recurring_interval_seconds
+                    .unwrap_or(1)
+                    .clamp(1, 86400);
+                let finished = model
+                    .finished_at
+                    .as_deref()
+                    .map(parse_timestamp)
+                    .transpose()?
+                    .unwrap_or(now);
+                active.state = Set("pending".into());
+                active.attempts = Set(0);
+                active.deferrals = Set(0);
+                active.lease_owner = Set(None);
+                active.lease_until = Set(None);
+                active.next_run_at = Set(Some(
+                    (finished + chrono::Duration::seconds(interval as i64))
+                        .max(now)
+                        .to_rfc3339(),
+                ));
+                tracing::warn!(kind = %model.kind, attempts = model.attempts, reason = ?model.last_error_code, "scheduling next execution after failure");
+            } else if request.recurring_interval_seconds.is_none() {
+                active.payload_json = Set(request.payload);
+            }
             active.priority = Set(model.priority.max(request.priority));
             active.max_attempts = Set(i64::from(request.max_attempts.max(1)));
             active.parent_id = Set(request.parent_id.map(|value| value.to_string()));
@@ -1899,6 +1943,9 @@ impl Database {
                 .filter(background_job::Column::LeaseUntil.lte(cutoff.clone()))
                 .exec(&self.connection)
                 .await?;
+            if result.rows_affected > 0 {
+                tracing::warn!(kind = %model.kind, attempts, terminal, lease_until = ?model.lease_until, "recovered expired job lease");
+            }
             count += result.rows_affected;
         }
         Ok(count)
@@ -2019,6 +2066,32 @@ impl Database {
         Ok((result.rows_affected == 1).then_some(stored))
     }
 
+    pub async fn checkpoint_store_batch(
+        &self,
+        (id, owner): (Uuid, &str),
+        next: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let changed = background_job::Entity::update_many()
+            .col_expr(
+                background_job::Column::PayloadJson,
+                Expr::value(serde_json::json!({"phase":next})),
+            )
+            .col_expr(background_job::Column::UpdatedAt, Expr::value(now.clone()))
+            .filter(background_job::Column::Id.eq(id.to_string()))
+            .filter(background_job::Column::Kind.eq(crate::background::RECONCILE_LIBRARY_STORE))
+            .filter(background_job::Column::State.eq("running"))
+            .filter(background_job::Column::LeaseOwner.eq(owner))
+            .filter(background_job::Column::LeaseUntil.gt(now))
+            .exec(&self.connection)
+            .await?;
+        anyhow::ensure!(
+            changed.rows_affected == 1,
+            "lost store reconciliation lease"
+        );
+        Ok(())
+    }
+
     pub async fn heartbeat_background_job(
         &self,
         id: Uuid,
@@ -2126,6 +2199,9 @@ impl Database {
         let recurring = model.recurring_interval_seconds;
         let mut active = model.into_active_model();
         if let Some(seconds) = recurring {
+            if active.kind.as_ref() == crate::background::RECONCILE_LIBRARY_STORE {
+                active.payload_json = Set(serde_json::json!({}));
+            }
             active.state = Set("pending".into());
             active.attempts = Set(0);
             active.deferrals = Set(0);
@@ -8427,6 +8503,14 @@ impl Database {
         Ok(())
     }
 
+    pub async fn client_scan_time(&self, client: &str) -> Result<Option<DateTime<Utc>>> {
+        download_client_scan::Entity::find_by_id(client)
+            .one(&self.connection)
+            .await?
+            .map(|row| parse_timestamp(&row.last_successful_at))
+            .transpose()
+    }
+
     #[cfg(test)]
     pub async fn complete_client_scan(
         &self,
@@ -10983,6 +11067,77 @@ mod tests {
             .expect("track index job query")
             .expect("track index job");
         assert_eq!(job.state, "pending");
+    }
+
+    #[tokio::test]
+    async fn expired_store_execution_resumes_checkpoint_with_fresh_budget() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("schedule.sqlite"))
+            .await
+            .unwrap();
+        let request = || EnqueueBackgroundJob {
+            deduplication_key: "reconcile-library-store:v1",
+            kind: crate::background::RECONCILE_LIBRARY_STORE,
+            payload: serde_json::json!({}),
+            provider_id: None,
+            lane: "maintenance",
+            priority: 1,
+            max_attempts: 1,
+            next_run_at: None,
+            parent_id: None,
+            recurring_interval_seconds: Some(300),
+        };
+        let id = db.enqueue_background_job(request()).await.unwrap();
+        let duration = std::time::Duration::from_secs(120);
+        db.claim_background_job("old", "maintenance", duration)
+            .await
+            .unwrap()
+            .unwrap();
+        db.checkpoint_store_batch((id, "old"), "catalog")
+            .await
+            .unwrap();
+        background_job::Entity::update_many()
+            .col_expr(
+                background_job::Column::LeaseUntil,
+                sea_orm::sea_query::Expr::value("2000-01-01T00:00:00Z"),
+            )
+            .filter(background_job::Column::Id.eq(id.to_string()))
+            .exec(&db.connection)
+            .await
+            .unwrap();
+        assert_eq!(db.recover_expired_background_jobs().await.unwrap(), 1);
+        assert!(
+            db.checkpoint_store_batch((id, "old"), "prune")
+                .await
+                .is_err()
+        );
+        db.enqueue_background_job(request()).await.unwrap();
+        let row = background_job::Entity::find_by_id(id.to_string())
+            .one(&db.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, "pending");
+        assert_eq!(row.attempts, 0);
+        assert_eq!(row.last_error_code.as_deref(), Some("worker_lease_expired"));
+        assert_eq!(row.payload_json["phase"], "catalog");
+        assert!(
+            db.claim_background_job("next", "maintenance", duration)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(db.cancel_background_job(id).await.unwrap());
+        db.enqueue_background_job(request()).await.unwrap();
+        assert_eq!(
+            background_job::Entity::find_by_id(id.to_string())
+                .one(&db.connection)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "cancelled"
+        );
     }
 
     #[tokio::test]
